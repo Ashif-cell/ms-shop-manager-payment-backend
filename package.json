@@ -1,0 +1,18 @@
+{
+  "name": "ms-shop-manager-payment-backend",
+  "version": "1.1.0",
+  "private": true,
+  "description": "MS Shop Manager payment and Google Play verification backend",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "firebase-admin": "^12.0.0",
+    "razorpay": "^2.9.6"
+  }
+}
