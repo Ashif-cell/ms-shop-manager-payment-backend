@@ -1867,21 +1867,45 @@ function createHandlers(deps) {
     }
     try {
       const roleDoc = await db.collection("admin_roles").doc(uid).get();
-      if (roleDoc.exists) {
+      if (roleDoc && roleDoc.exists) {
         const rData = roleDoc.data() || {};
         if (rData.isActive === true && (!rData.uid || String(rData.uid).trim() === uid)) {
           return true;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      const msg = String(err && err.message || "");
+      const isPerm = msg.includes("PERMISSION_DENIED") || (err && err.code === 7);
+      console.error(`[IMEI Admin Check] Firestore error verifying admin_roles: ${msg}`);
+      const dbErr = new Error(
+        isPerm
+          ? "Backend database permission denied. Check Firestore service account IAM roles."
+          : "Backend database unavailable while verifying admin privileges."
+      );
+      dbErr.statusCode = 503;
+      dbErr.errorType = "DATABASE_UNAVAILABLE";
+      throw dbErr;
+    }
 
     try {
       const userDoc = await db.collection("users").doc(uid).get();
-      const uData = userDoc.exists ? (userDoc.data() || {}) : {};
+      const uData = userDoc && userDoc.exists ? (userDoc.data() || {}) : {};
       if ((uData.membershipActive === true || uData.isVip === true) && Number(uData.membershipExpiresAt || 0) > now) {
         return true;
       }
-    } catch (_) {}
+    } catch (err) {
+      const msg = String(err && err.message || "");
+      const isPerm = msg.includes("PERMISSION_DENIED") || (err && err.code === 7);
+      console.error(`[IMEI VIP Check] Firestore error verifying users: ${msg}`);
+      const dbErr = new Error(
+        isPerm
+          ? "Backend database permission denied. Check Firestore service account IAM roles."
+          : "Backend database unavailable while verifying VIP privileges."
+      );
+      dbErr.statusCode = 503;
+      dbErr.errorType = "DATABASE_UNAVAILABLE";
+      throw dbErr;
+    }
 
     return false;
   }
@@ -1916,11 +1940,25 @@ function createHandlers(deps) {
       const todayDate = getKolkataDayKey(now);
       const callerEmail = String(caller.email || "").trim().toLowerCase();
 
-      const [isVipUnlimited, userDoc] = await Promise.all([
-        resolveImeiAdminOrVip(uid, callerEmail, now),
-        db.collection("users").doc(uid).get()
-      ]);
-      const uData = userDoc.exists ? (userDoc.data() || {}) : {};
+      const isVipUnlimited = await resolveImeiAdminOrVip(uid, callerEmail, now);
+      let userDoc;
+      try {
+        userDoc = await db.collection("users").doc(uid).get();
+      } catch (docErr) {
+        const msg = String(docErr && docErr.message || "");
+        const isPerm = msg.includes("PERMISSION_DENIED") || (docErr && docErr.code === 7);
+        console.error(`[IMEI Status] Firestore error reading users: ${msg}`);
+        const dbErr = new Error(
+          isPerm
+            ? "Backend database permission denied. Check Firestore service account IAM roles."
+            : "Backend database unavailable."
+        );
+        dbErr.statusCode = 503;
+        dbErr.errorType = "DATABASE_UNAVAILABLE";
+        throw dbErr;
+      }
+
+      const uData = userDoc && userDoc.exists ? (userDoc.data() || {}) : {};
       const quota = buildImeiQuotaState(uData, todayDate, isVipUnlimited);
 
       return res.status(200).json({
@@ -1930,6 +1968,7 @@ function createHandlers(deps) {
     } catch (err) {
       return res.status(err.statusCode || 500).json({
         success: false,
+        errorType: err.errorType || "UNKNOWN",
         error: err.message || "Failed to fetch IMEI status"
       });
     }
@@ -1985,38 +2024,55 @@ function createHandlers(deps) {
       let reservation = { mode: "VIP", reserved: false };
 
       if (!isAdminOrVip) {
-        reservation = await db.runTransaction(async (transaction) => {
-          const freshDoc = await transaction.get(userRef);
-          const fData = freshDoc.exists ? (freshDoc.data() || {}) : {};
-          const hasUsedDailyToday = String(fData.dailyImeiFreeDate || "") === todayDate && fData.dailyImeiFreeUsed === true;
-          const rem = Math.max(0, Number(fData.imeiRemainingChecks || 0));
+        try {
+          reservation = await db.runTransaction(async (transaction) => {
+            const freshDoc = await transaction.get(userRef);
+            const fData = freshDoc.exists ? (freshDoc.data() || {}) : {};
+            const hasUsedDailyToday = String(fData.dailyImeiFreeDate || "") === todayDate && fData.dailyImeiFreeUsed === true;
+            const rem = Math.max(0, Number(fData.imeiRemainingChecks || 0));
 
-          if (!hasUsedDailyToday) {
-            transaction.set(userRef, {
-              dailyImeiFreeDate: todayDate,
-              dailyImeiFreeUsed: true,
-              updatedAt: now
-            }, { merge: true });
-            return {
-              mode: "DAILY_FREE",
-              reserved: true,
-              prevDate: fData.dailyImeiFreeDate || "",
-              prevUsed: Boolean(fData.dailyImeiFreeUsed)
-            };
-          } else if (rem > 0) {
-            transaction.set(userRef, {
-              imeiRemainingChecks: rem - 1,
-              updatedAt: now
-            }, { merge: true });
-            return { mode: "PAID_CHECK", reserved: true };
+            if (!hasUsedDailyToday) {
+              transaction.set(userRef, {
+                dailyImeiFreeDate: todayDate,
+                dailyImeiFreeUsed: true,
+                updatedAt: now
+              }, { merge: true });
+              return {
+                mode: "DAILY_FREE",
+                reserved: true,
+                prevDate: fData.dailyImeiFreeDate || "",
+                prevUsed: Boolean(fData.dailyImeiFreeUsed)
+              };
+            } else if (rem > 0) {
+              transaction.set(userRef, {
+                imeiRemainingChecks: rem - 1,
+                updatedAt: now
+              }, { merge: true });
+              return { mode: "PAID_CHECK", reserved: true };
+            }
+
+            const e = new Error("Today's free IMEI check has been used. Watch 1 rewarded ad to unlock your next IMEI check.");
+            e.statusCode = 402;
+            e.errorType = "QUOTA_EXCEEDED";
+            e.quota = buildImeiQuotaState(fData, todayDate, false);
+            throw e;
+          });
+        } catch (txErr) {
+          if (txErr.statusCode === 402) {
+            throw txErr;
           }
-
-          const e = new Error("Today's free IMEI check has been used. Watch 1 rewarded ad to unlock your next IMEI check.");
-          e.statusCode = 402;
-          e.errorType = "QUOTA_EXCEEDED";
-          e.quota = buildImeiQuotaState(fData, todayDate, false);
-          throw e;
-        });
+          const msg = String(txErr && txErr.message || "");
+          const isPerm = msg.includes("PERMISSION_DENIED") || (txErr && txErr.code === 7);
+          console.error(`[IMEI Quota] Firestore quota transaction error: ${msg}`);
+          const dbErr = new Error(
+            isPerm
+              ? "Backend database permission denied. Check Firestore service account IAM roles."
+              : "Backend database unavailable while checking IMEI quota."
+          );
+          dbErr.statusCode = 503;
+          dbErr.errorType = "DATABASE_UNAVAILABLE";
+          throw dbErr;
+        }
         eligibilityMode = reservation.mode;
       }
 
@@ -2134,8 +2190,15 @@ function createHandlers(deps) {
         });
       }
 
-      const freshDocFinal = await userRef.get();
-      const fDataFinal = freshDocFinal.exists ? (freshDocFinal.data() || {}) : {};
+      let fDataFinal = {};
+      try {
+        const freshDocFinal = await userRef.get();
+        if (freshDocFinal && freshDocFinal.exists) {
+          fDataFinal = freshDocFinal.data() || {};
+        }
+      } catch (freshErr) {
+        console.warn(`[IMEI Post-Check] Could not re-fetch user quota: ${freshErr.message}`);
+      }
       const quota = buildImeiQuotaState(fDataFinal, todayDate, isAdminOrVip);
 
       return res.status(200).json({
@@ -2173,72 +2236,90 @@ function createHandlers(deps) {
       const todayDate = getKolkataDayKey(now);
       const isVipUnlimited = await resolveImeiAdminOrVip(uid, String(caller.email || "").trim().toLowerCase(), now);
 
-      const outcome = await db.runTransaction(async (transaction) => {
-        const userRef = db.collection("users").doc(uid);
-        const safeUnlockDocId = rawUnlockId
-          ? `ad_${crypto.createHash("sha256").update(`${uid}_${rawUnlockId}`).digest("hex").slice(0, 24)}`
-          : null;
-        const unlockRef = safeUnlockDocId ? db.collection("imei_ad_unlocks").doc(safeUnlockDocId) : null;
+      let outcome;
+      try {
+        outcome = await db.runTransaction(async (transaction) => {
+          const userRef = db.collection("users").doc(uid);
+          const safeUnlockDocId = rawUnlockId
+            ? `ad_${crypto.createHash("sha256").update(`${uid}_${rawUnlockId}`).digest("hex").slice(0, 24)}`
+            : null;
+          const unlockRef = safeUnlockDocId ? db.collection("imei_ad_unlocks").doc(safeUnlockDocId) : null;
 
-        const [userDoc, existingUnlock] = await Promise.all([
-          transaction.get(userRef),
-          unlockRef ? transaction.get(unlockRef) : Promise.resolve(null)
-        ]);
-        const uData = userDoc.exists ? (userDoc.data() || {}) : {};
+          const [userDoc, existingUnlock] = await Promise.all([
+            transaction.get(userRef),
+            unlockRef ? transaction.get(unlockRef) : Promise.resolve(null)
+          ]);
+          const uData = userDoc.exists ? (userDoc.data() || {}) : {};
 
-        if (existingUnlock && existingUnlock.exists) {
-          const curQuota = buildImeiQuotaState(uData, todayDate, isVipUnlimited);
-          return {
-            alreadyProcessed: true,
-            newRemainingChecks: curQuota.remainingChecks,
-            dailyCount: curQuota.dailyAdUnlocksUsed,
-            quota: curQuota
+          if (existingUnlock && existingUnlock.exists) {
+            const curQuota = buildImeiQuotaState(uData, todayDate, isVipUnlimited);
+            return {
+              alreadyProcessed: true,
+              newRemainingChecks: curQuota.remainingChecks,
+              dailyCount: curQuota.dailyAdUnlocksUsed,
+              quota: curQuota
+            };
+          }
+
+          const prevDate = String(uData.dailyImeiAdDate || "");
+          const todayCount = prevDate === todayDate ? Number(uData.dailyImeiAdUnlocks || 0) : 0;
+
+          if (todayCount >= 10) {
+            const e = new Error("Daily rewarded IMEI ad unlock limit (10) reached. Try again tomorrow.");
+            e.statusCode = 429;
+            throw e;
+          }
+
+          const nextRemaining = Math.max(0, Number(uData.imeiRemainingChecks || 0)) + 1;
+          const nextDailyCount = todayCount + 1;
+          const updatedUser = {
+            ...uData,
+            imeiRemainingChecks: nextRemaining,
+            dailyImeiAdDate: todayDate,
+            dailyImeiAdUnlocks: nextDailyCount
           };
+
+          transaction.set(userRef, {
+            imeiRemainingChecks: nextRemaining,
+            dailyImeiAdDate: todayDate,
+            dailyImeiAdUnlocks: nextDailyCount,
+            updatedAt: now
+          }, { merge: true });
+
+          if (unlockRef) {
+            transaction.set(unlockRef, {
+              id: safeUnlockDocId,
+              uid,
+              unlockId: rawUnlockId,
+              todayDate,
+              grantedChecks: 1,
+              timestamp: now
+            });
+          }
+
+          return {
+            alreadyProcessed: false,
+            newRemainingChecks: nextRemaining,
+            dailyCount: nextDailyCount,
+            quota: buildImeiQuotaState(updatedUser, todayDate, isVipUnlimited)
+          };
+        });
+      } catch (txErr) {
+        if (txErr.statusCode === 429) {
+          throw txErr;
         }
-
-        const prevDate = String(uData.dailyImeiAdDate || "");
-        const todayCount = prevDate === todayDate ? Number(uData.dailyImeiAdUnlocks || 0) : 0;
-
-        if (todayCount >= 10) {
-          const e = new Error("Daily rewarded IMEI ad unlock limit (10) reached. Try again tomorrow.");
-          e.statusCode = 429;
-          throw e;
-        }
-
-        const nextRemaining = Math.max(0, Number(uData.imeiRemainingChecks || 0)) + 1;
-        const nextDailyCount = todayCount + 1;
-        const updatedUser = {
-          ...uData,
-          imeiRemainingChecks: nextRemaining,
-          dailyImeiAdDate: todayDate,
-          dailyImeiAdUnlocks: nextDailyCount
-        };
-
-        transaction.set(userRef, {
-          imeiRemainingChecks: nextRemaining,
-          dailyImeiAdDate: todayDate,
-          dailyImeiAdUnlocks: nextDailyCount,
-          updatedAt: now
-        }, { merge: true });
-
-        if (unlockRef) {
-          transaction.set(unlockRef, {
-            id: safeUnlockDocId,
-            uid,
-            unlockId: rawUnlockId,
-            todayDate,
-            grantedChecks: 1,
-            timestamp: now
-          });
-        }
-
-        return {
-          alreadyProcessed: false,
-          newRemainingChecks: nextRemaining,
-          dailyCount: nextDailyCount,
-          quota: buildImeiQuotaState(updatedUser, todayDate, isVipUnlimited)
-        };
-      });
+        const msg = String(txErr && txErr.message || "");
+        const isPerm = msg.includes("PERMISSION_DENIED") || (txErr && txErr.code === 7);
+        console.error(`[IMEI Ad Unlock] Firestore error: ${msg}`);
+        const dbErr = new Error(
+          isPerm
+            ? "Backend database permission denied. Check Firestore service account IAM roles."
+            : "Backend database unavailable while unlocking check."
+        );
+        dbErr.statusCode = 503;
+        dbErr.errorType = "DATABASE_UNAVAILABLE";
+        throw dbErr;
+      }
 
       return res.status(200).json({
         success: true,
@@ -2250,6 +2331,7 @@ function createHandlers(deps) {
     } catch (err) {
       return res.status(err.statusCode || 500).json({
         success: false,
+        errorType: err.errorType || "UNKNOWN",
         error: err.message || "Failed to unlock IMEI check via ad"
       });
     }

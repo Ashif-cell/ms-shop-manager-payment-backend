@@ -34,16 +34,20 @@ function getRazorpay() {
 
 function initFirebase() {
   if (admin.apps.length) return admin.app();
-  const raw = process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (!raw) throw new Error("Google service account is not configured (GOOGLE_PLAY_SERVICE_ACCOUNT_JSON missing)");
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.GOOGLE_SERVICE_ACCOUNT_JSON ||
+    process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON;
+  if (!raw) throw new Error("Firebase service account is not configured (FIREBASE_SERVICE_ACCOUNT_JSON missing)");
 
   const serviceAccount = typeof raw === "string" ? JSON.parse(raw) : { ...raw };
   if (serviceAccount.private_key && serviceAccount.private_key.includes("\\n")) {
     serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, "\n");
   }
 
+  const projectId = serviceAccount.project_id || "st-topup";
   admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount)
+    credential: admin.credential.cert(serviceAccount),
+    projectId
   });
   return admin.app();
 }
